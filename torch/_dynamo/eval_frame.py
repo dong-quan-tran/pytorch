@@ -1549,6 +1549,7 @@ class OptimizeContext(_TorchDynamoContext):
         hooks: Hooks | None = None,
         isolate_recompiles: bool = False,
         dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+        compiled_autograd: bool | None = None,
     ) -> None:
         install_generation_tagging_init()
 
@@ -1572,7 +1573,11 @@ class OptimizeContext(_TorchDynamoContext):
             dynamic_shapes=dynamic_shapes,
         )
 
-        if config.compiled_autograd:
+        if compiled_autograd is None:
+            compiled_autograd = config.compiled_autograd
+        self._compiled_autograd = compiled_autograd
+        self._rebuild_ctx = rebuild_ctx if compiled_autograd else None
+        if compiled_autograd:
             _dynamic = self._dynamic
             if _dynamic is None:
                 _dynamic = not torch._dynamo.config.assume_static_by_default
@@ -1599,16 +1604,31 @@ class OptimizeContext(_TorchDynamoContext):
         result._is_torch_compile = True  # type: ignore[attr-defined]
         return result
 
+    @classmethod
+    def _restore(cls, kwargs: dict[str, Any]) -> OptimizeContext:
+        return cls(**kwargs)
+
     def __reduce__(
         self,
-    ) -> tuple[type[OptimizeContext], tuple[Any, ...], dict[str, Any]]:
-        return (
-            self.__class__,
-            (self.callback, self._backend_ctx_ctor, self.first_ctx),
+    ) -> tuple[Callable[..., OptimizeContext], tuple[dict[str, Any]]]:
+        # Pass the options through __init__ to reinstall the hooks. Keep them
+        # in the reduce arguments so deepcopy copies them with the callback.
+        return self._restore, (
             {
+                "callback": self.callback,
+                "backend_ctx_ctor": self._backend_ctx_ctor,
+                "first_ctx": self.first_ctx,
+                "fullgraph": self.fullgraph,
+                "error_on_graph_break": self.error_on_graph_break,
                 "export": self.export,
                 "dynamic": self._dynamic,
                 "compiler_config": self.compiler_config,
+                "rebuild_ctx": self._rebuild_ctx,
+                "package": self._package,
+                "hooks": self._hooks,
+                "isolate_recompiles": self._isolate_recompiles_id != -1,
+                "dynamic_shapes": self._dynamic_shapes,
+                "compiled_autograd": self._compiled_autograd,
             },
         )
 
@@ -2012,19 +2032,21 @@ def check_for_incompatible_configs() -> None:
         )
 
 
-def optimize(*args: Any, **kwargs: Any) -> OptimizeContext | _NullDecorator:
-    def rebuild_ctx() -> OptimizeContext | _NullDecorator:
-        ca_kwargs_override = config.compiled_autograd_kwargs_override
-        if ca_kwargs_override:
-            # NOTE: The process of translating other `torch.compile` kwargs to `torch._dynamo.optimize` kwargs
-            # is more complicated, we will add it in the future when needed.
-            if set(ca_kwargs_override.keys()) != {"fullgraph"}:
-                raise AssertionError(
-                    f"Only `fullgraph` kwarg override is supported for now, but got {ca_kwargs_override.keys()}"
-                )
-            kwargs["nopython"] = ca_kwargs_override["fullgraph"]
-        return optimize(*args, **kwargs)
+def _rebuild_ctx(*args: Any, **kwargs: Any) -> OptimizeContext | _NullDecorator:
+    ca_kwargs_override = config.compiled_autograd_kwargs_override
+    if ca_kwargs_override:
+        # NOTE: The process of translating other `torch.compile` kwargs to `torch._dynamo.optimize` kwargs
+        # is more complicated, we will add it in the future when needed.
+        if set(ca_kwargs_override.keys()) != {"fullgraph"}:
+            raise AssertionError(
+                f"Only `fullgraph` kwarg override is supported for now, but got {ca_kwargs_override.keys()}"
+            )
+        kwargs["nopython"] = ca_kwargs_override["fullgraph"]
+    return optimize(*args, **kwargs)
 
+
+def optimize(*args: Any, **kwargs: Any) -> OptimizeContext | _NullDecorator:
+    rebuild_ctx = functools.partial(_rebuild_ctx, *args, **kwargs)
     return _optimize(rebuild_ctx, *args, **kwargs)
 
 
@@ -2722,9 +2744,7 @@ def optimize_assert(*args: Any, **kwargs: Any) -> OptimizeContext:
         rebuild_ctx = kwargs["rebuild_ctx"]
         del kwargs["rebuild_ctx"]
     else:
-
-        def rebuild_ctx() -> OptimizeContext:
-            return optimize_assert(*args, **kwargs)
+        rebuild_ctx = functools.partial(optimize_assert, *args, **kwargs)
 
     return _optimize_assert(rebuild_ctx, *args, **kwargs)
 

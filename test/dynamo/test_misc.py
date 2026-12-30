@@ -5853,6 +5853,63 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(3))
 
+    @parametrize("use_pickle", [False, True])
+    def test_optimized_module_roundtrip(self, use_pickle):
+        counter = CompileCounter()
+        model = torch.compile(
+            torch.nn.ReLU(), backend=counter, dynamic=True, fullgraph=True
+        )
+        # Copy the counter with the module so we observe its copied backend.
+        if use_pickle:
+            cloned, counter = pickle.loads(pickle.dumps((model, counter)))
+        else:
+            cloned, counter = copy.deepcopy((model, counter))
+
+        for rows in (3, 5):
+            x = torch.randn(rows, 7)
+            self.assertEqual(cloned(x), x.relu())
+        self.assertEqual(counter.frame_count, 1)
+        self.assertTrue(cloned.dynamo_ctx.fullgraph)
+
+    @parametrize("use_pickle", [False, True])
+    def test_optimize_context_roundtrip(self, use_pickle):
+        ctx = torch._dynamo.optimize(
+            "eager",
+            error_on_graph_break=True,
+            guard_fail_fn=[].append,
+            isolate_recompiles=True,
+            dynamic_shapes={},
+        )
+        restored = pickle.loads(pickle.dumps(ctx)) if use_pickle else copy.deepcopy(ctx)
+        self.assertTrue(restored.error_on_graph_break)
+        self.assertIsNot(restored._hooks, ctx._hooks)
+        self.assertIs(restored._hooks, restored.callback.hooks)
+        self.assertIsNotNone(restored._hooks.guard_fail_fn)
+        self.assertIsNotNone(restored._dynamic_shapes)
+        with torch._dynamo.config.patch(raise_on_ctx_manager_usage=False), restored:
+            self.assertIs(
+                torch._dynamo.config._dynamic_shapes_spec, restored._dynamic_shapes
+            )
+        self.assertNotEqual(restored._isolate_recompiles_id, -1)
+        self.assertNotEqual(restored._isolate_recompiles_id, ctx._isolate_recompiles_id)
+
+    @parametrize("use_pickle", [False, True])
+    def test_compiled_autograd_roundtrip(self, use_pickle):
+        with torch._dynamo.config.patch(compiled_autograd=True):
+            ctx = torch._dynamo.optimize("eager")
+        restored = pickle.loads(pickle.dumps(ctx)) if use_pickle else copy.deepcopy(ctx)
+
+        @restored
+        def train(x):
+            x.sin().sum().backward()
+
+        x = torch.randn(4, requires_grad=True)
+        train(x)
+        self.assertEqual(x.grad, x.cos())
+        self.assertEqual(
+            torch._dynamo.utils.counters["compiled_autograd"]["captures"], 1
+        )
+
     def test_optimize_on_module(self):
         class MockModule(torch.nn.Module):
             def __init__(self) -> None:
